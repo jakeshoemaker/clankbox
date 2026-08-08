@@ -216,3 +216,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# clankbox: real secrets never leave the box
+secrets/*.env
+!secrets/example.env

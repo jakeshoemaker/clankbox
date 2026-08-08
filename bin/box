@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# box — run an agent container on a worktree, inside a tmux session.
+#
+# The container is the fixed environment; the harness is whatever binary you
+# run inside it. Same mount path (/work), same env file, same tmux naming,
+# no matter which agent you're driving.
+
+IMAGE="clankbox:latest"
+TOOLS_VOLUME="clankbox-tools"
+REPO_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+
+usage() {
+  cat <<EOF
+usage:
+  box build                       build the clankbox image
+  box up <worktree-path> [name]   start a box on a worktree + attach tmux
+  box ls                          list running boxes and sessions
+  box kill <name>                 stop a box and its tmux session
+
+First time inside a box, install your harness (persists in a shared volume):
+  npm i -g @anthropic-ai/claude-code     # or codex, or whatever's next
+EOF
+}
+
+cmd="${1:-}"
+case "$cmd" in
+
+  build)
+    docker build -t "$IMAGE" "$REPO_DIR/docker"
+    ;;
+
+  up)
+    wt="$(realpath "${2:?usage: box up <worktree-path> [name]}")"
+    [ -d "$wt" ] || { echo "box: not a directory: $wt" >&2; exit 1; }
+
+    # session name: <parent-dir>-<worktree-dir>, e.g. myproj-fix-auth
+    name="${3:-$(basename "$(dirname "$wt")")-$(basename "$wt")}"
+    name="${name//[^a-zA-Z0-9_-]/-}"
+    cname="box-$name"
+
+    env_file="$REPO_DIR/secrets/default.env"
+    [ -f "$env_file" ] || {
+      echo "box: missing $env_file — cp secrets/example.env secrets/default.env and fill it in" >&2
+      exit 1
+    }
+
+    if [ -z "$(docker ps -q -f "name=^${cname}\$")" ]; then
+      docker rm -f "$cname" >/dev/null 2>&1 || true
+      run_args=(
+        -d --name "$cname" --init
+        --env-file "$env_file"
+        -v "$wt:/work"
+        -v "$TOOLS_VOLUME:/home/agent/.local"
+      )
+      # git identity comes from the host; auth comes from the env file
+      [ -f "$HOME/.gitconfig" ] && run_args+=(-v "$HOME/.gitconfig:/home/agent/.gitconfig:ro")
+      docker run "${run_args[@]}" "$IMAGE" >/dev/null
+      echo "box: started $cname on $wt"
+    fi
+
+    if ! tmux has-session -t "=$name" 2>/dev/null; then
+      tmux new-session -d -s "$name" "docker exec -it $cname bash"
+    fi
+    if [ -n "${TMUX:-}" ]; then
+      tmux switch-client -t "=$name"
+    else
+      tmux attach -t "=$name"
+    fi
+    ;;
+
+  ls)
+    docker ps --filter "name=box-" --format 'table {{.Names}}\t{{.Status}}'
+    echo
+    tmux ls 2>/dev/null || echo "(no tmux sessions)"
+    ;;
+
+  kill)
+    name="${2:?usage: box kill <name>}"
+    tmux kill-session -t "=$name" 2>/dev/null || true
+    docker rm -f "box-$name" >/dev/null 2>&1 || true
+    echo "box: killed box-$name"
+    ;;
+
+  *)
+    usage
+    exit 1
+    ;;
+esac
